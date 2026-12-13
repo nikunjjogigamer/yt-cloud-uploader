@@ -34,22 +34,32 @@ try:
 
     redirect_uri = st.secrets["REDIRECT_URI"]
 
-    if "code" in st.query_params and "google_creds" not in st.session_state:
-        st.session_state.google_creds = exchange_code_for_tokens(
-            st.query_params["code"], redirect_uri
-        )
+    if "code" in st.query_params:
+        service_state = st.query_params.get("state", "drive")
+        tokens = exchange_code_for_tokens(st.query_params["code"], redirect_uri)
+        if service_state == "youtube":
+            st.session_state.yt_creds = tokens
+        else:
+            st.session_state.drive_creds = tokens
         st.query_params.clear()
         st.rerun()
 
-    if "google_creds" not in st.session_state:
-        st.info("Step 1: Connect your Google Drive & YouTube account to load your `YT_Incoming` folder.")
-        auth_url = get_auth_url(redirect_uri)
-        st.link_button("Connect Google Drive & YouTube", auth_url, type="primary")
+    if "drive_creds" not in st.session_state:
+        st.info("Step 1 of 2: Connect Google Drive to access your `YT_Incoming` folder.")
+        st.link_button("1. Connect Google Drive", get_auth_url(redirect_uri, "drive"), type="primary")
         st.stop()
 
-    creds = st.session_state.google_creds
-    incoming_id = get_or_create_folder(creds, "YT_Incoming")
-    uploaded_id = get_or_create_folder(creds, "YT_Uploaded")
+    if "yt_creds" not in st.session_state:
+        st.success("Google Drive connected!")
+        st.info("Step 2 of 2: Connect YouTube so the app can upload and schedule your videos.")
+        st.link_button("2. Connect YouTube Channel", get_auth_url(redirect_uri, "youtube"), type="primary")
+        st.stop()
+
+    drive_creds = st.session_state.drive_creds
+    yt_creds = st.session_state.yt_creds
+
+    incoming_id = get_or_create_folder(drive_creds, "YT_Incoming")
+    uploaded_id = get_or_create_folder(drive_creds, "YT_Uploaded")
 
     with st.sidebar:
         st.header("Schedule Settings")
@@ -58,7 +68,7 @@ try:
         sort_by = st.selectbox("Video Order", ["Oldest File First", "Filename (A-Z)"])
         scan_clicked = st.button("1. Scan & Analyze Drive Videos", type="primary", use_container_width=True)
 
-    drive_files = list_incoming_videos(creds, incoming_id, sort_oldest_first=(sort_by == "Oldest File First"))
+    drive_files = list_incoming_videos(drive_creds, incoming_id, sort_oldest_first=(sort_by == "Oldest File First"))
     st.info(f"Found **{len(drive_files)}** video(s) in Google Drive `YT_Incoming` folder.")
 
     if "analyzed_videos" not in st.session_state:
@@ -77,7 +87,7 @@ try:
                     tmp_fd, tmp_path = tempfile.mkstemp(prefix="gdrive_", suffix=ext)
                     os.close(tmp_fd)
                     try:
-                        download_drive_file(creds, f_meta["id"], tmp_path)
+                        download_drive_file(drive_creds, f_meta["id"], tmp_path)
                         meta = analyze_gaming_video(tmp_path, fname)
                         assigned_date = start_date + timedelta(days=idx)
                         results.append({
@@ -143,16 +153,16 @@ try:
                         tmp_fd, tmp_path = tempfile.mkstemp(prefix="yt_up_", suffix=ext)
                         os.close(tmp_fd)
                         try:
-                            download_drive_file(creds, item["drive_id"], tmp_path)
+                            download_drive_file(drive_creds, item["drive_id"], tmp_path)
                             video_id = upload_scheduled_video(
-                                creds=creds,
+                                yt_creds=yt_creds,
                                 video_path=tmp_path,
                                 title=item["title"],
                                 description=item["description"],
                                 hashtags=item["hashtags"],
                                 publish_at_iso=iso_timestamp,
                             )
-                            move_drive_file(creds, item["drive_id"], incoming_id, uploaded_id)
+                            move_drive_file(drive_creds, item["drive_id"], incoming_id, uploaded_id)
                             st.success(f"Uploaded **{item['filename']}** (Video ID: `{video_id}`) -> Scheduled for `{iso_timestamp}`")
                         except Exception as e:
                             st.error(f"Upload failed for {item['filename']}: {e}")
