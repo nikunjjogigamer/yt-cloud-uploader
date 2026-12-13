@@ -4,10 +4,8 @@ import urllib.parse
 import requests
 import streamlit as st
 
-SCOPES = " ".join([
-    "https://www.googleapis.com/auth/drive.file",
-    "https://www.googleapis.com/auth/youtube.upload",
-])
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 
 
 def get_client_config() -> dict:
@@ -16,13 +14,15 @@ def get_client_config() -> dict:
     return data.get("web") or data.get("installed")
 
 
-def get_auth_url(redirect_uri: str) -> str:
+def get_auth_url(redirect_uri: str, service: str) -> str:
     cfg = get_client_config()
+    scope = DRIVE_SCOPE if service == "drive" else YOUTUBE_SCOPE
     params = {
         "client_id": cfg["client_id"],
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": SCOPES,
+        "scope": scope,
+        "state": service,
         "access_type": "offline",
         "prompt": "consent",
     }
@@ -70,7 +70,7 @@ def _headers(creds: dict) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def get_or_create_folder(creds: dict, folder_name: str) -> str:
+def get_or_create_folder(drive_creds: dict, folder_name: str) -> str:
     q = (
         f"name = '{folder_name}' and "
         "mimeType = 'application/vnd.google-apps.folder' and "
@@ -78,7 +78,7 @@ def get_or_create_folder(creds: dict, folder_name: str) -> str:
     )
     res = requests.get(
         "https://www.googleapis.com/drive/v3/files",
-        headers=_headers(creds),
+        headers=_headers(drive_creds),
         params={"q": q, "spaces": "drive", "fields": "files(id, name)"},
         timeout=30,
     )
@@ -89,7 +89,7 @@ def get_or_create_folder(creds: dict, folder_name: str) -> str:
 
     create_res = requests.post(
         "https://www.googleapis.com/drive/v3/files",
-        headers={**_headers(creds), "Content-Type": "application/json"},
+        headers={**_headers(drive_creds), "Content-Type": "application/json"},
         json={"name": folder_name, "mimeType": "application/vnd.google-apps.folder"},
         params={"fields": "id"},
         timeout=30,
@@ -98,7 +98,7 @@ def get_or_create_folder(creds: dict, folder_name: str) -> str:
     return create_res.json()["id"]
 
 
-def list_incoming_videos(creds: dict, incoming_folder_id: str, sort_oldest_first: bool = True) -> list:
+def list_incoming_videos(drive_creds: dict, incoming_folder_id: str, sort_oldest_first: bool = True) -> list:
     order_by = "createdTime asc" if sort_oldest_first else "name asc"
     q = (
         f"'{incoming_folder_id}' in parents and "
@@ -107,7 +107,7 @@ def list_incoming_videos(creds: dict, incoming_folder_id: str, sort_oldest_first
     )
     res = requests.get(
         "https://www.googleapis.com/drive/v3/files",
-        headers=_headers(creds),
+        headers=_headers(drive_creds),
         params={
             "q": q,
             "orderBy": order_by,
@@ -120,10 +120,10 @@ def list_incoming_videos(creds: dict, incoming_folder_id: str, sort_oldest_first
     return res.json().get("files", [])
 
 
-def download_drive_file(creds: dict, file_id: str, dest_path: str):
+def download_drive_file(drive_creds: dict, file_id: str, dest_path: str):
     with requests.get(
         f"https://www.googleapis.com/drive/v3/files/{file_id}",
-        headers=_headers(creds),
+        headers=_headers(drive_creds),
         params={"alt": "media"},
         stream=True,
         timeout=300,
@@ -135,10 +135,10 @@ def download_drive_file(creds: dict, file_id: str, dest_path: str):
                     f.write(chunk)
 
 
-def move_drive_file(creds: dict, file_id: str, old_parent_id: str, new_parent_id: str):
+def move_drive_file(drive_creds: dict, file_id: str, old_parent_id: str, new_parent_id: str):
     res = requests.patch(
         f"https://www.googleapis.com/drive/v3/files/{file_id}",
-        headers=_headers(creds),
+        headers=_headers(drive_creds),
         params={
             "addParents": new_parent_id,
             "removeParents": old_parent_id,
@@ -150,7 +150,7 @@ def move_drive_file(creds: dict, file_id: str, old_parent_id: str, new_parent_id
 
 
 def upload_scheduled_video(
-    creds: dict,
+    yt_creds: dict,
     video_path: str,
     title: str,
     description: str,
@@ -175,7 +175,7 @@ def upload_scheduled_video(
     init_res = requests.post(
         "https://www.googleapis.com/upload/youtube/v3/videos",
         headers={
-            **_headers(creds),
+            **_headers(yt_creds),
             "Content-Type": "application/json; charset=UTF-8",
             "X-Upload-Content-Length": str(file_size),
             "X-Upload-Content-Type": "video/*",
