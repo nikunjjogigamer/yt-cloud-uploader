@@ -1,164 +1,155 @@
 import json
 import os
+import requests
+import shutil
+import subprocess
 import tempfile
-from datetime import datetime, time, timedelta
+import time
 import streamlit as st
 
-st.set_page_config(page_title="Cloud YouTube Gaming Scheduler", layout="wide")
-st.title("Cloud YouTube Gaming Auto-Analyzer & Scheduler")
 
-app_password = st.secrets.get("APP_PASSWORD", "")
-if app_password:
-    if "authenticated_user" not in st.session_state:
-        st.session_state.authenticated_user = False
-    if not st.session_state.authenticated_user:
-        pwd = st.text_input("Enter Dashboard Passcode", type="password")
-        if st.button("Unlock"):
-            if pwd == app_password:
-                st.session_state.authenticated_user = True
-                st.rerun()
-            else:
-                st.error("Incorrect passcode.")
-        st.stop()
+def get_video_duration_seconds(video_path: str) -> float:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        video_path,
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    return float(result.stdout.strip())
 
-from analyzer import analyze_gaming_video
-from cloud_services import (
-    build_oauth_flow,
-    download_drive_file,
-    get_google_services,
-    get_or_create_folder,
-    list_incoming_videos,
-    move_drive_file,
-    upload_scheduled_video,
-)
 
-redirect_uri = st.secrets["REDIRECT_URI"]
+def classify_video_format(duration_sec: float) -> str:
+    return "Shorts" if duration_sec <= 180.0 else "Long-Form"
 
-if "code" in st.query_params and "google_creds" not in st.session_state:
-    flow = build_oauth_flow(redirect_uri)
-    flow.fetch_token(code=st.query_params["code"])
-    st.session_state.google_creds = json.loads(flow.credentials.to_json())
-    st.query_params.clear()
-    st.rerun()
 
-if "google_creds" not in st.session_state:
-    st.info("Step 1: Connect your Google Drive & YouTube account to load your `YT_Incoming` folder.")
-    flow = build_oauth_flow(redirect_uri)
-    auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline")
-    st.link_button("Connect Google Drive & YouTube", auth_url, type="primary")
-    st.stop()
+def analyze_gaming_video(video_path: str, original_filename: str) -> dict:
+    api_key = st.secrets.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is missing in Streamlit Secrets.")
 
-drive, youtube = get_google_services(st.session_state.google_creds)
-incoming_id = get_or_create_folder(drive, "YT_Incoming")
-uploaded_id = get_or_create_folder(drive, "YT_Uploaded")
+    duration_sec = get_video_duration_seconds(video_path)
+    video_format = classify_video_format(duration_sec)
 
-with st.sidebar:
-    st.header("Schedule Settings")
-    start_date = st.date_input("1st Video Publish Date", value=datetime.now().date() + timedelta(days=1))
-    publish_time = st.time_input("Daily Publish Time (IST)", value=time(18, 0))
-    sort_by = st.selectbox("Video Order", ["Oldest File First", "Filename (A-Z)"])
-    scan_clicked = st.button("1. Scan & Analyze Drive Videos", type="primary", use_container_width=True)
+    ext = os.path.splitext(original_filename)[1] or ".mp4"
+    tmp_fd, safe_temp_path = tempfile.mkstemp(prefix="yt_upload_", suffix=ext)
+    os.close(tmp_fd)
+    shutil.copy2(video_path, safe_temp_path)
 
-drive_files = list_incoming_videos(drive, incoming_id, sort_oldest_first=(sort_by == "Oldest File First"))
-st.info(f"Found **{len(drive_files)}** video(s) in Google Drive `YT_Incoming` folder.")
+    file_uri = None
+    file_name = None
 
-if "analyzed_videos" not in st.session_state:
-    st.session_state.analyzed_videos = []
+    try:
+        file_size = os.path.getsize(safe_temp_path)
+        start_headers = {
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(file_size),
+            "X-Goog-Upload-Header-Content-Type": "video/mp4",
+            "Content-Type": "application/json",
+        }
+        start_res = requests.post(
+            f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={api_key}",
+            headers=start_headers,
+            json={"file": {"display_name": os.path.basename(safe_temp_path)}},
+            timeout=60,
+        )
+        start_res.raise_for_status()
+        upload_url = start_res.headers["X-Goog-Upload-URL"]
 
-if scan_clicked:
-    if not drive_files:
-        st.warning("Upload your gaming videos to the `YT_Incoming` folder in Google Drive first.")
-    else:
-        results = []
-        progress = st.progress(0)
-        for idx, f_meta in enumerate(drive_files):
-            fname = f_meta["name"]
-            with st.spinner(f"Cloud analyzing ({idx + 1}/{len(drive_files)}): {fname}..."):
-                ext = os.path.splitext(fname)[1] or ".mp4"
-                tmp_fd, tmp_path = tempfile.mkstemp(prefix="gdrive_", suffix=ext)
-                os.close(tmp_fd)
-                try:
-                    download_drive_file(drive, f_meta["id"], tmp_path)
-                    meta = analyze_gaming_video(tmp_path, fname)
-                    assigned_date = start_date + timedelta(days=idx)
-                    results.append({
-                        "drive_id": f_meta["id"],
-                        "filename": fname,
-                        "duration_sec": meta["duration_sec"],
-                        "category": meta["category"],
-                        "title": meta["title"],
-                        "description": meta["description"],
-                        "hashtags": meta["hashtags"],
-                        "publish_date": assigned_date,
-                        "publish_time": publish_time,
-                        "approved": True,
-                    })
-                except Exception as e:
-                    st.error(f"Failed to analyze {fname}: {e}")
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-            progress.progress((idx + 1) / len(drive_files))
+        with open(safe_temp_path, "rb") as f:
+            upload_res = requests.post(
+                upload_url,
+                headers={
+                    "Content-Length": str(file_size),
+                    "X-Goog-Upload-Offset": "0",
+                    "X-Goog-Upload-Command": "upload, finalize",
+                },
+                data=f,
+                timeout=300,
+            )
+        upload_res.raise_for_status()
+        file_info = upload_res.json().get("file", {})
+        file_uri = file_info["uri"]
+        file_name = file_info["name"]
 
-        st.session_state.analyzed_videos = results
-        st.success("Cloud analysis complete! Review and edit below before uploading.")
+        state = file_info.get("state", "PROCESSING")
+        while state == "PROCESSING":
+            time.sleep(5)
+            check_res = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
+                timeout=30,
+            )
+            check_res.raise_for_status()
+            state = check_res.json().get("state", "FAILED")
 
-if st.session_state.analyzed_videos:
-    st.subheader("Review & Approve Scheduled Queue")
+        if state != "ACTIVE":
+            raise RuntimeError(f"Gemini video processing failed: {state}")
 
-    for i, item in enumerate(st.session_state.analyzed_videos):
-        with st.container(border=True):
-            col1, col2, col3 = st.columns([2, 4, 2])
+        format_rules = (
+            "This is a YouTube SHORTS video (3 minutes or shorter). Keep the title punchy, high-curiosity, "
+            "and under 55 characters so it does not get cut off on mobile. Always include #Shorts in the hashtags."
+            if video_format == "Shorts"
+            else "This is a LONG-FORM YouTube gaming video (longer than 3 minutes). Write a high-CTR gaming title "
+                 "(55-70 characters) highlighting the key challenge, clutch moment, or outcome, plus an engaging 2-3 sentence description."
+        )
 
-            with col1:
-                st.markdown(f"**File:** `{item['filename']}`")
-                st.markdown(f"**Length:** `{item['duration_sec']}s`")
-                item["category"] = st.selectbox(
-                    "Detected Type",
-                    ["Shorts", "Long-Form"],
-                    index=0 if item["category"] == "Shorts" else 1,
-                    key=f"cat_{i}",
+        prompt = f"""
+        Watch and listen to this gaming video carefully. Identify the game being played, 
+        key action moments, wins/fails, scores, or funny highlights.
+
+        {format_rules}
+
+        Return ONLY a valid JSON object with these exact keys:
+        {{
+          "title": "Highly clickable YouTube title (without hashtags inside the title unless natural)",
+          "description": "Engaging YouTube description summarizing the gameplay",
+          "hashtags": "#Gaming #Gameplay #YourRelevantTags"
+        }}
+        """
+
+        gen_res = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            json={
+                "contents": [
+                    {
+                        "parts": [
+                            {"file_data": {"mime_type": "video/mp4", "file_uri": file_uri}},
+                            {"text": prompt},
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "temperature": 0.7,
+                },
+            },
+            timeout=120,
+        )
+        gen_res.raise_for_status()
+        raw_text = gen_res.json()["candidates"][0]["content"]["parts"][0]["text"]
+        data = json.loads(raw_text)
+
+    finally:
+        if file_name:
+            try:
+                requests.delete(
+                    f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
+                    timeout=15,
                 )
-                item["approved"] = st.checkbox("Approve for Upload", value=item["approved"], key=f"app_{i}")
+            except Exception:
+                pass
+        if os.path.exists(safe_temp_path):
+            try:
+                os.remove(safe_temp_path)
+            except Exception:
+                pass
 
-            with col2:
-                item["title"] = st.text_input("Clickable Title", value=item["title"], key=f"title_{i}")
-                item["hashtags"] = st.text_input("Hashtags", value=item["hashtags"], key=f"tags_{i}")
-                item["description"] = st.text_area("Description", value=item["description"], height=80, key=f"desc_{i}")
-
-            with col3:
-                item["publish_date"] = st.date_input("Publish Date", value=item["publish_date"], key=f"date_{i}")
-                item["publish_time"] = st.time_input("Publish Time (IST)", value=item["publish_time"], key=f"time_{i}")
-
-    if st.button("2. Approve & Upload Selected to YouTube", type="primary"):
-        approved_items = [v for v in st.session_state.analyzed_videos if v["approved"]]
-        if not approved_items:
-            st.warning("No videos are checked for approval.")
-        else:
-            for item in approved_items:
-                dt_combined = datetime.combine(item["publish_date"], item["publish_time"])
-                iso_timestamp = dt_combined.strftime("%Y-%m-%dT%H:%M:%S+05:30")
-
-                with st.spinner(f"Streaming {item['filename']} from Drive to YouTube ({iso_timestamp})..."):
-                    ext = os.path.splitext(item["filename"])[1] or ".mp4"
-                    tmp_fd, tmp_path = tempfile.mkstemp(prefix="yt_up_", suffix=ext)
-                    os.close(tmp_fd)
-                    try:
-                        download_drive_file(drive, item["drive_id"], tmp_path)
-                        video_id = upload_scheduled_video(
-                            youtube=youtube,
-                            video_path=tmp_path,
-                            title=item["title"],
-                            description=item["description"],
-                            hashtags=item["hashtags"],
-                            publish_at_iso=iso_timestamp,
-                        )
-                        move_drive_file(drive, item["drive_id"], incoming_id, uploaded_id)
-                        st.success(f"Uploaded **{item['filename']}** (Video ID: `{video_id}`) -> Scheduled for `{iso_timestamp}`")
-                    except Exception as e:
-                        st.error(f"Upload failed for {item['filename']}: {e}")
-                    finally:
-                        if os.path.exists(tmp_path):
-                            os.remove(tmp_path)
-
-            st.session_state.analyzed_videos = []
+    return {
+        "duration_sec": round(duration_sec, 1),
+        "category": video_format,
+        "title": data.get("title", original_filename),
+        "description": data.get("description", ""),
+        "hashtags": data.get("hashtags", "#Gaming"),
+    }
